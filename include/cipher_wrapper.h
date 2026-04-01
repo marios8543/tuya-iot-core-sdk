@@ -7,8 +7,8 @@ extern "C" {
 
 #include <stdint.h>
 #include "mbedtls/platform.h"
-#include "mbedtls/cipher.h"
 #include "mbedtls/md.h"
+#include "psa/crypto.h"
 
 typedef struct {
     unsigned char *key;
@@ -19,7 +19,7 @@ typedef struct {
     size_t nonce_len;
     size_t ad_len;
     size_t data_len;
-    mbedtls_cipher_type_t cipher_type;
+    psa_algorithm_t cipher_type;  // e.g. PSA_ALG_GCM, PSA_ALG_CCM
 } cipher_params_t;
 
 
@@ -31,13 +31,13 @@ int mbedtls_cipher_auth_decrypt_wrapper(const cipher_params_t* input,
                                         unsigned char *output, size_t *olen,
                                         unsigned char *tag, size_t tag_len);
 
-int mbedtls_message_digest( mbedtls_md_type_t md_type, 
-                            const uint8_t* input, size_t ilen, 
-                            uint8_t* digest);
+int mbedtls_message_digest(mbedtls_md_type_t md_type,
+                           const uint8_t* input, size_t ilen,
+                           uint8_t* digest);
 
 int mbedtls_message_digest_hmac(mbedtls_md_type_t md_type,
                                 const uint8_t* key, size_t keylen,
-                                const uint8_t* input, size_t ilen, 
+                                const uint8_t* input, size_t ilen,
                                 uint8_t* digest);
 
 #ifdef __cplusplus

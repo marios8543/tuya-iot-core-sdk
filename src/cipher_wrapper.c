@@ -1,4 +1,3 @@
-// https://tls.mbed.org/module-level-design-cipher
 #include <stdio.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -9,6 +8,10 @@
 #include "tuya_cloud_types.h"
 #include "log.h"
 
+#include "psa/crypto.h"
+#include "mbedtls/platform.h"
+#include "mbedtls/md.h"
+
 
 int mbedtls_cipher_auth_encrypt_wrapper(const cipher_params_t* input,
                                         unsigned char *output, size_t *olen,
@@ -18,51 +21,40 @@ int mbedtls_cipher_auth_encrypt_wrapper(const cipher_params_t* input,
         return OPRT_INVALID_PARM;
     }
 
-    int ret = OPRT_OK;
+    psa_status_t status;
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_key_id_t key_id = 0;
+    size_t out_len = 0;
 
-    mbedtls_cipher_info_t* cipher_info;
-    mbedtls_cipher_context_t cipher_ctx;
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_ENCRYPT);
+    psa_set_key_algorithm(&attributes, input->cipher_type);
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+    psa_set_key_bits(&attributes, input->key_len * 8);
 
-    mbedtls_cipher_init(&cipher_ctx);
-
-    /*
-   * Read the Cipher and MD from the command line
-   */
-    cipher_info = (mbedtls_cipher_info_t*)mbedtls_cipher_info_from_type(input->cipher_type);
-    if (cipher_info == NULL) {
-        log_error("Cipher not found\n");
-        ret = OPRT_INVALID_PARM;
-        goto EXIT;
-    }
-    
-    if ((ret = mbedtls_cipher_setup(&cipher_ctx, cipher_info)) != 0) {
-        log_error("mbedtls_cipher_setup failed\n");
-        goto EXIT;
-    }
-    
-    if (input->key_len * 8 != cipher_info->key_bitlen) {
-        log_error("key_len:%d", input->key_len * 8);
-        ret = OPRT_INVALID_PARM;
-        goto EXIT;
+    status = psa_import_key(&attributes, input->key, input->key_len, &key_id);
+    if (status != PSA_SUCCESS) {
+        log_error("psa_import_key failed: %d", status);
+        return OPRT_COM_ERROR;
     }
 
-    if (ret = mbedtls_cipher_setkey(&cipher_ctx, input->key, cipher_info->key_bitlen, MBEDTLS_ENCRYPT) != 0) {
-        log_error("mbedtls_cipher_setkey() returned error\n");
-        goto EXIT;
+    /* PSA appends the tag to the output buffer, so we need room for
+     * ciphertext + tag. We then split them to match the old interface. */
+    status = psa_aead_encrypt(key_id, input->cipher_type,
+                              input->nonce, input->nonce_len,
+                              input->ad, input->ad_len,
+                              input->data, input->data_len,
+                              output, input->data_len + tag_len, &out_len);
+
+    psa_destroy_key(key_id);
+
+    if (status != PSA_SUCCESS) {
+        log_error("psa_aead_encrypt failed: %d", status);
+        return OPRT_COM_ERROR;
     }
 
-    /*
-   * Encrypt and write the ciphertext.
-   */
-    ret = mbedtls_cipher_auth_encrypt( &cipher_ctx,
-                                        input->nonce, input->nonce_len,
-                                        input->ad, input->ad_len,
-                                        input->data, input->data_len,
-                                        output, olen, 
-                                        tag, tag_len);
-EXIT:
-    mbedtls_cipher_free(&cipher_ctx);
-    return (ret);
+    *olen = out_len - tag_len;
+    memcpy(tag, output + *olen, tag_len);
+    return OPRT_OK;
 }
 
 int mbedtls_cipher_auth_decrypt_wrapper(const cipher_params_t* input,
@@ -73,65 +65,51 @@ int mbedtls_cipher_auth_decrypt_wrapper(const cipher_params_t* input,
         return OPRT_INVALID_PARM;
     }
 
-    int ret = OPRT_OK;
+    psa_status_t status;
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_key_id_t key_id = 0;
 
-    const mbedtls_cipher_info_t* cipher_info;
-    mbedtls_cipher_context_t cipher_ctx;
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_DECRYPT);
+    psa_set_key_algorithm(&attributes, input->cipher_type);
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+    psa_set_key_bits(&attributes, input->key_len * 8);
 
-    mbedtls_cipher_init(&cipher_ctx);
-
-    /*
-   * Read the Cipher and MD from the command line
-   */
-    cipher_info = mbedtls_cipher_info_from_type(input->cipher_type);
-    if (cipher_info == NULL) {
-        log_error("Cipher '%s' not found\n",
-            "mbedtls_cipher_info_from_type(MBEDTLS_CIPHER_AES_128_CBC)");
-        goto EXIT;
+    status = psa_import_key(&attributes, input->key, input->key_len, &key_id);
+    if (status != PSA_SUCCESS) {
+        log_error("psa_import_key failed: %d", status);
+        return OPRT_COM_ERROR;
     }
 
-    if ((ret = mbedtls_cipher_setup(&cipher_ctx, cipher_info)) != 0) {
-        log_error("mbedtls_cipher_setup failed\n");
-        goto EXIT;
+    /* PSA expects ciphertext + tag concatenated in a single input buffer. */
+    size_t ciphertext_with_tag_len = input->data_len + tag_len;
+    unsigned char *ciphertext_with_tag = mbedtls_calloc(1, ciphertext_with_tag_len);
+    if (ciphertext_with_tag == NULL) {
+        psa_destroy_key(key_id);
+        return OPRT_MALLOC_FAILED;
+    }
+    memcpy(ciphertext_with_tag, input->data, input->data_len);
+    memcpy(ciphertext_with_tag + input->data_len, tag, tag_len);
+
+    status = psa_aead_decrypt(key_id, input->cipher_type,
+                              input->nonce, input->nonce_len,
+                              input->ad, input->ad_len,
+                              ciphertext_with_tag, ciphertext_with_tag_len,
+                              output, input->data_len, olen);
+
+    mbedtls_free(ciphertext_with_tag);
+    psa_destroy_key(key_id);
+
+    if (status != PSA_SUCCESS) {
+        log_error("psa_aead_decrypt failed: %d", status);
+        return OPRT_COM_ERROR;
     }
 
-    /*
-   *  The encrypted file must be structured as follows:
-   *
-   *        00 .. 15              Initialization Vector
-   *        16 .. 31              Encrypted Block #1
-   *           ..
-   *      N*16 .. (N+1)*16 - 1    Encrypted Block #N
-   *  (N+1)*16 .. (N+1)*16 + n    Hash(ciphertext)
-   */
-
-    if (mbedtls_cipher_get_block_size(&cipher_ctx) == 0) {
-        log_error("Invalid cipher block size: 0. \n");
-        goto EXIT;
-    }
-
-    if (mbedtls_cipher_setkey(&cipher_ctx, input->key, cipher_info->key_bitlen, MBEDTLS_DECRYPT) != 0) {
-        log_error("mbedtls_cipher_setkey() returned error\n");
-        goto EXIT;
-    }
-
-    /*
-   * Decrypt and write the plaintext.
-   */
-    ret = mbedtls_cipher_auth_decrypt( &cipher_ctx,
-                                        input->nonce, input->nonce_len,
-                                        input->ad, input->ad_len,
-                                        input->data, input->data_len,
-                                        output, olen, 
-                                        tag, tag_len);
-EXIT:
-    mbedtls_cipher_free(&cipher_ctx);
-    return (ret);
+    return OPRT_OK;
 }
 
-int mbedtls_message_digest( mbedtls_md_type_t md_type, 
-                            const uint8_t* input, size_t ilen, 
-                            uint8_t* digest)
+int mbedtls_message_digest(mbedtls_md_type_t md_type,
+                           const uint8_t* input, size_t ilen,
+                           uint8_t* digest)
 {
     if (input == NULL || ilen == 0 || digest == NULL)
         return -1;
@@ -155,25 +133,45 @@ exit:
 
 int mbedtls_message_digest_hmac(mbedtls_md_type_t md_type,
                                 const uint8_t* key, size_t keylen,
-                                const uint8_t* input, size_t ilen, 
+                                const uint8_t* input, size_t ilen,
                                 uint8_t* digest)
-    {
+{
     if (key == NULL || keylen == 0 || input == NULL || ilen == 0 || digest == NULL)
         return -1;
 
-    mbedtls_md_context_t md_ctx;
-    mbedtls_md_init(&md_ctx);
-    int ret = mbedtls_md_setup(&md_ctx, mbedtls_md_info_from_type(md_type), 1);
-    if (ret != 0) {
-        log_error("mbedtls_md_setup() returned -0x%04x\n", -ret);
-        goto exit;
+    psa_algorithm_t alg;
+    switch (md_type) {
+        case MBEDTLS_MD_SHA256: alg = PSA_ALG_HMAC(PSA_ALG_SHA_256); break;
+        case MBEDTLS_MD_SHA1:   alg = PSA_ALG_HMAC(PSA_ALG_SHA_1);   break;
+        case MBEDTLS_MD_SHA512: alg = PSA_ALG_HMAC(PSA_ALG_SHA_512); break;
+        case MBEDTLS_MD_MD5:    alg = PSA_ALG_HMAC(PSA_ALG_MD5);     break;
+        default:
+            log_error("unsupported md_type: %d", md_type);
+            return -1;
     }
 
-    mbedtls_md_hmac_starts(&md_ctx, key, keylen);
-    mbedtls_md_hmac_update(&md_ctx, input, ilen);
-    mbedtls_md_hmac_finish(&md_ctx, digest);
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_SIGN_MESSAGE);
+    psa_set_key_algorithm(&attributes, alg);
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_HMAC);
+    psa_set_key_bits(&attributes, keylen * 8);
 
-exit:
-    mbedtls_md_free(&md_ctx);
-    return ret;
+    psa_key_id_t key_id = 0;
+    psa_status_t status = psa_import_key(&attributes, key, keylen, &key_id);
+    if (status != PSA_SUCCESS) {
+        log_error("psa_import_key failed: %d", status);
+        return -1;
+    }
+
+    size_t digest_len = 0;
+    status = psa_mac_compute(key_id, alg, input, ilen,
+                             digest, PSA_MAC_MAX_SIZE, &digest_len);
+    psa_destroy_key(key_id);
+
+    if (status != PSA_SUCCESS) {
+        log_error("psa_mac_compute failed: %d", status);
+        return -1;
+    }
+
+    return 0;
 }
